@@ -1,10 +1,13 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
+import { createMatrixRain } from './matrix.js';
 
 export function main() {
   const container = document.getElementById('terminal');
   if (!container) return;
+
+  const matrix = createMatrixRain();
 
   const term = new Terminal({
     theme: { foreground: '#00ff00', cursor: '#00ff00' }
@@ -77,6 +80,25 @@ export function main() {
       cursorPos = 0;
       inputEnabled = true;
     }
+    prompt();
+  }
+
+  // Ctrl+C interrupt (shell-style). Drops whatever is on the current line,
+  // moves to a fresh line, prints "^C", stops the matrix rain if it happens
+  // to be running, then emits a new prompt. The discarded input is NOT added
+  // to history (matching bash/zsh). Shared by the onKey and onData paths.
+  async function interruptLine() {
+    // Walk the visible cursor to end-of-line, then blank the whole input
+    // region with spaces and return the cursor to the start, so the ^C lands
+    // on a clean line instead of overprinting half-typed text.
+    while (cursorPos < currentCommand.length) { term.write('\x1b[C'); cursorPos++; }
+    term.write('\b'.repeat(cursorPos));
+    term.write(' '.repeat(currentCommand.length));
+    term.write('\b'.repeat(currentCommand.length));
+    term.writeln('^C');
+    currentCommand = '';
+    cursorPos = 0;
+    if (matrix.isActive()) matrix.stop();
     prompt();
   }
 
@@ -172,6 +194,16 @@ export function main() {
         setCommand(pastCommands[++commandIndex] || '');
       }
       suppressNextOnData();
+    } else if (ev.ctrlKey && (ev.key === 'c' || ev.key === 'C')) {
+      // Ctrl+C: shell-style interrupt. If there's a text selection, let the
+      // browser/xterm do native copy instead (so users can grab output). When
+      // nothing is selected, interrupt the line, print ^C, stop any matrix
+      // rain, and drop to a fresh prompt. Not recorded in history (like bash).
+      if (!term.hasSelection()) {
+        ev.preventDefault();
+        interruptLine();
+        suppressNextOnData();
+      }
     }
   });
 
@@ -188,6 +220,14 @@ export function main() {
     // key events. Anything beginning with ESC must never be written as a
     // printable.
     if (data.charCodeAt(0) === 0x1b) return;
+    // Ctrl+C arrives as 0x03 on platforms that route it through onData
+    // (mobile soft keyboards / IMEs that don't fire onKey). Match the
+    // onKey behavior: clear the line, print ^C, stop matrix rain if on,
+    // and drop to a fresh prompt. Fire-and-forget like submitLine().
+    if (data.indexOf('\x03') !== -1) {
+      interruptLine();
+      return;
+    }
     for (const ch of data) {
       if (ch === '\r') {
         // Fire-and-forget; submitLine is async and re-enables input.
@@ -255,6 +295,8 @@ export function main() {
       term.writeln('history                     Print command history');
       term.writeln('whoami                      List current user');
       term.writeln('tmaj                        Print a joke (alias tellmeajoke)');
+      term.writeln('matrix                      Toggle matrix rain');
+      term.writeln('matrix stop                 Stop matrix rain or Ctrl + C');
     } else if (command === 'clear') {
       term.clear();
     } else if (command === 'whoami') {
@@ -323,6 +365,27 @@ export function main() {
       await toggleFullScreen();
     } else {
       await origExecute(command);
+    }
+  }
+
+  // ---- Matrix commands -------------------------------------------------
+  // The rain effect itself lives in ./matrix.js (createMatrixRain). Here we
+  // only wire the `matrix` / `matrix stop` commands to that controller and
+  // let everything else fall through to the existing command handlers.
+  const preMatrixExecute = executeCommand;
+  executeCommand = async function(command) {
+    if (command === 'matrix') {
+      // No-arg `matrix` toggles the effect on/off.
+      if (matrix.isActive()) {
+        matrix.stop();
+      } else {
+        matrix.start();
+      }
+    } else if (command === 'matrix stop') {
+      matrix.stop();
+      term.writeln('matrix: stopped');
+    } else {
+      await preMatrixExecute(command);
     }
   }
 }
